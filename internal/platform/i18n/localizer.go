@@ -24,7 +24,7 @@ func (c *Catalog) Localizer(l Lang, tz *time.Location) *Localizer {
 	if tz == nil {
 		tz = time.UTC
 	}
-	return &Localizer{Lang: l, TZ: tz, cat: c, now: time.Now}
+	return &Localizer{Lang: l, TZ: tz, cat: c, now: c.clock()}
 }
 
 // WithNow returns a copy whose clock is now, for tests.

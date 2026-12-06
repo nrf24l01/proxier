@@ -11,6 +11,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy"
 	"github.com/tikhonp/proxier/internal/modules/servers/remote"
 	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
@@ -73,6 +74,14 @@ func (s *Service) selfcheckStep(ctx context.Context, r *jobs.Run) error {
 		r.Log().Info("%s is %s: nothing to check", srv.Name, srv.State)
 		return nil
 	}
+	// The self-check and the SSH stats are independent switches. One SSH
+	// connection serves both when both are on.
+	selfOn := s.allows(ctx, srv.ID, dist.BuiltinSelf)
+	statsOn := s.statsEnabled(ctx, srv.ID)
+	if !selfOn && !statsOn {
+		r.Log().Info("%s has the self-check and the stats off: nothing to do", srv.Name)
+		return nil
+	}
 	cfg, err := s.Config(ctx)
 	if err != nil {
 		return err
@@ -96,23 +105,27 @@ func (s *Service) selfcheckStep(ctx context.Context, r *jobs.Run) error {
 	default:
 		func() {
 			defer func() { _ = conn.Close() }()
-			var rerr error
-			results, rerr = remote.SelfCheck(ctx, env, conn, setup.Dir, setup.Checks, cfg.Remote)
-			if rerr != nil {
-				res.Class, detail["error"] = SelfUnreachable, rerr.Error()
-				results = nil
-				return
-			}
-			res.Class, res.OK = SelfOK, true
-			for _, c := range results {
-				if !c.Pass {
-					res.Class, res.OK = SelfStackFailed, false
+			if selfOn {
+				var rerr error
+				results, rerr = remote.SelfCheck(ctx, env, conn, setup.Dir, setup.Checks, cfg.Remote)
+				if rerr != nil {
+					res.Class, detail["error"] = SelfUnreachable, rerr.Error()
+					results = nil
+					return
+				}
+				res.Class, res.OK = SelfOK, true
+				for _, c := range results {
+					if !c.Pass {
+						res.Class, res.OK = SelfStackFailed, false
+					}
 				}
 			}
-			if st, serr := remote.Stats(ctx, env, conn, setup.Dir); serr != nil {
-				r.Log().Warn("Could not read the stats: %v", serr)
-			} else {
-				reading = &st
+			if statsOn {
+				if st, serr := remote.Stats(ctx, env, conn, setup.Dir); serr != nil {
+					r.Log().Warn("Could not read the stats: %v", serr)
+				} else {
+					reading = &st
+				}
 			}
 		}()
 		if ctx.Err() != nil {
@@ -143,13 +156,18 @@ func (s *Service) selfcheckStep(ctx context.Context, r *jobs.Run) error {
 	at := s.now()
 	res.At = db.At(at)
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := store.InsertCheckResult(ctx, tx, res); err != nil {
-			return err
+		if selfOn {
+			if err := store.InsertCheckResult(ctx, tx, res); err != nil {
+				return err
+			}
 		}
 		if reading != nil {
 			if err := s.Stats.Store(ctx, tx, srv.ID, at, *reading); err != nil {
 				return err
 			}
+		}
+		if !selfOn {
+			return nil
 		}
 		return s.crossings(ctx, tx, srv.ID, results, cfg, r.Info().Actor())
 	})
@@ -208,6 +226,10 @@ func (s *Service) proxytestStep(ctx context.Context, r *jobs.Run) error {
 	p, err := s.payloadOf(r)
 	if err != nil {
 		return err
+	}
+	if !s.allows(ctx, p.ServerID, dist.BuiltinProxy) {
+		p.Skipped = "the proxy test is off in the server's profile"
+		return r.SavePayload(ctx, p)
 	}
 	busy, err := s.Jobs.BusyExcept(ctx, serverKey(p.ServerID), JobSelfcheck)
 	if err != nil {
@@ -303,6 +325,9 @@ func (s *Service) proxytestStep(ctx context.Context, r *jobs.Run) error {
 			return err
 		}
 		if ok && now.Sub(last.Time) < cfg.OnDemandAfter {
+			return nil
+		}
+		if !s.allows(ctx, p.ServerID, dist.BuiltinExternal) {
 			return nil
 		}
 		if _, err := s.enqueueExternal(ctx, tx, p.ServerID, "on_demand", 0, r.Info().Actor()); err != nil {

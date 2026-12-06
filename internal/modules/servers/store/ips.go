@@ -99,7 +99,7 @@ func HolderOfHostname(ctx context.Context, q sqlx.QueryerContext, host string) (
 // health state is unknown, no candidate counts.
 func SetServerIP(ctx context.Context, tx sqlx.ExtContext, id int64, ip string, at db.Time) error {
 	res, err := tx.ExecContext(ctx, `UPDATE servers_servers SET ip = ?, ip_changed_at = ?, candidate = NULL, candidate_count = 0,
-		counted_proxy_at = NULL WHERE id = ? AND state = 'active'`, ip, at, id)
+		counted_proxy_at = NULL, health_generation = health_generation + 1 WHERE id = ? AND state = 'active'`, ip, at, id)
 	if unique(err, "servers_servers.ip") {
 		return ErrIPInUse
 	}

@@ -54,6 +54,14 @@ func (s *Service) rollupStep(ctx context.Context, r *jobs.Run) error {
 	if err := s.Stats.Rollup(ctx); err != nil {
 		return err
 	}
+	// Health observations follow the same 30-day retention as check results.
+	// Pruning runs with the hourly rollup, so a long-running install does not
+	// grow the table forever.
+	if s.Dist != nil {
+		if err := s.Dist.PruneObservations(ctx, db.At(s.now().Add(-ObservationRetention))); err != nil {
+			return err
+		}
+	}
 	r.Log().Info("Rolled up samples and pruned old results")
 	return nil
 }

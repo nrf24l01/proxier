@@ -21,6 +21,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/dns/cloudflare"
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/servers/health"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/ipchange"
 	"github.com/tikhonp/proxier/internal/modules/servers/manifest"
 	"github.com/tikhonp/proxier/internal/modules/servers/migrations"
@@ -60,7 +61,10 @@ type Module struct {
 	// Stats keeps the metric samples; Health runs the checks and decides the verdict.
 	Stats  *stats.Service
 	Health *health.Service
-	AI     *aicheck.Service
+	// Dist is the distributed monitoring store (data sources, profiles,
+	// observations) that Health reads when a profile is not legacy.
+	Dist *dist.Store
+	AI   *aicheck.Service
 	// Retire takes servers out of service for good.
 	Retire *retire.Service
 	// IPChange moves servers to another IP and forgets previous ones.
@@ -111,9 +115,10 @@ func (m *Module) Init(d module.Deps) error {
 	})
 	m.Stats = stats.New(d.DB, d.Settings)
 	m.AI = aicheck.New(aicheck.Deps{DB: d.DB, Events: d.Events, Jobs: d.Jobs, Settings: d.Settings, Vault: d.Vault})
+	m.Dist = dist.NewStore(d.DB, d.Vault, d.Events)
 	m.Health = health.New(health.Deps{
 		DB: d.DB, Events: d.Events, Vault: d.Vault, Jobs: d.Jobs, SSH: d.SSH, Settings: d.Settings, I18n: d.I18n,
-		Stats: m.Stats, Log: d.Log,
+		Stats: m.Stats, Dist: m.Dist, Log: d.Log,
 		Setup: func(ctx context.Context, id int64) (health.Setup, error) {
 			cs, err := m.Deploy.CheckSetup(ctx, id)
 			return health.Setup{Server: cs.Server, Dir: cs.Dir, Checks: cs.Checks, ProxyTestURL: cs.ProxyTestURL}, err
@@ -165,7 +170,7 @@ func (m *Module) Init(d module.Deps) error {
 	// An agent session ends in the transaction that publishes or discards its draft.
 	m.Templates.DraftEnded = m.Agent.CloseForDraft
 	// The validators that need the embedded xray and the endpoint types.
-	validate.XrayConfig, validate.EndpointFields = proxy.ValidateConfig, endpoint.Check
+	validate.XrayConfig, validate.EndpointFields, validate.EndpointWarnings = proxy.ValidateConfig, endpoint.Check, endpoint.Warnings
 	return nil
 }
 
@@ -213,20 +218,32 @@ func (*Module) SettingsPages() []ui.SettingsPage {
 	return []ui.SettingsPage{{Slug: "servers", Area: access.Settings, Title: "settings.servers", Order: 35}}
 }
 
-// Integrations adds the Cloudflare row to Settings → Integrations.
+// Integrations adds the Cloudflare row and the monitoring row to Settings →
+// Integrations. One failing integration must not hide the other.
 func (m *Module) Integrations(ctx context.Context) []ui.IntegrationRow {
 	row := ui.IntegrationRow{Name: "Cloudflare", Href: "/settings/integrations/cloudflare", State: i18n.T(ctx, "integrations.not_configured"), SetUp: true}
 	token, err := m.deps.Settings.Get(ctx, cloudflare.TokenKey)
 	if err != nil {
 		m.deps.Log.Error("servers: cloudflare settings", "error", err)
-		return []ui.IntegrationRow{row}
-	}
-	if token != "" {
+	} else if token != "" {
 		zones, _ := m.deps.Settings.Get(ctx, cloudflare.ZonesKey)
 		row.On = true
 		row.State = i18n.T(ctx, "servers.cloudflare.state", i18n.Args{"n": len(dns.SplitZones(zones))})
 	}
-	return []ui.IntegrationRow{row}
+	healthRow := ui.IntegrationRow{Name: i18n.T(ctx, "settings.integrations.health"), Href: "/settings/integrations/health", SetUp: true}
+	if m.Dist != nil {
+		if sources, err := m.Dist.ListSources(ctx); err == nil && len(sources) > 0 {
+			healthRow.On = true
+			enabled := 0
+			for _, src := range sources {
+				if src.Enabled {
+					enabled++
+				}
+			}
+			healthRow.State = i18n.T(ctx, "health.mon.sources.state", i18n.Args{"n": enabled})
+		}
+	}
+	return []ui.IntegrationRow{row, healthRow}
 }
 
 // Messages merges the module's texts: the core table and the template pages'.
@@ -363,22 +380,33 @@ func (m *Module) searchBrief(ctx context.Context, q string, limit int) ([]ui.Sea
 
 // SubjectTypes are the subject types of the module's events. "location" is
 // that of the location events recorded before servers had a country (ADR
-// 0015); Activity still shows them.
+// 0015); Activity still shows them. "health" is the runtime monitoring
+// configuration (data sources and profiles), which belongs to no single server.
 func (*Module) SubjectTypes() []string {
-	return []string{"server", "template", "location", "home", "rollout"}
+	return []string{"server", "template", "location", "home", "rollout", "health"}
 }
 
 // NameSubjects names subjects for Activity, Jobs and notifications.
 func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
 	out := map[string]ui.SubjectRef{}
 	for _, id := range ids {
+		switch typ {
+		case "home":
+			out[id] = ui.SubjectRef{Label: i18n.T(ctx, "subject.home"), Href: "/"}
+		case "health":
+			// Monitoring configuration belongs to the installation, not a
+			// server: name it and point at its settings page. Its id is a
+			// word ("monitoring"), not a number.
+			out[id] = ui.SubjectRef{Label: i18n.T(ctx, "subject.monitoring"), Href: "/settings/integrations/health"}
+		}
+		if _, done := out[id]; done {
+			continue
+		}
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
 			continue
 		}
 		switch typ {
-		case "home":
-			out[id] = ui.SubjectRef{Label: i18n.T(ctx, "subject.home"), Href: "/"}
 		case "location":
 			// Locations are gone; the event that added one still names it.
 			list, err := events.List(ctx, m.deps.DB.R, events.Filter{Type: "location.created", Subject: events.Subject{Type: "location", ID: id}, Limit: 1})

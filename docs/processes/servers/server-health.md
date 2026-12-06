@@ -76,6 +76,53 @@ The server changes health state after the same candidate appears in 2 consecutiv
 - A timeline of health states (24 h / 7 d / 30 d).
 - **Run checks now**, **Pause checks**.
 
+## Prometheus monitoring
+
+The checks above run from Proxier itself. A **monitoring profile** can instead (or also) decide the server from measurements that Prometheus-compatible sources collected elsewhere. The configuration is runtime application configuration: it is stored in Settings and the module's tables, never in a template manifest. The manifest `checks` and `proxy_test.url` are untouched.
+
+A profile has:
+
+- a **type**, `legacy` (the rules above) or `distributed` (this section);
+- independent switches for the built-in checks: reference, self-check, proxy test, external check and previous-IP test. A disabled check is never scheduled, queued, run by **Run checks now**, delayed or used as a fallback; its old results stay in history but no longer count. SSH stats have their own switch and follow the self-check's session but not its verdict;
+- zero or more **PromQL checks**, each with a data source, a scope (`server` or `endpoint`), a role, an interval, a timeout, a maximum age, a query template, optional observed-at, measurement-identity and metric queries, expected probe labels, a numeric condition, optional metrics and whether it is required or affects the verdict.
+
+The roles are not interchangeable:
+
+| Role | What it says |
+|---|---|
+| `primary` | Whether a client in that network can use the endpoint. It is the evidence the verdict is drawn from. |
+| `reference` | Whether an independent control network sees the same target. It corroborates blocked (it works) and down (it does not), and never votes on its own. |
+| `probe-control` | Whether that vantage could measure at all. A failed one excludes its probe's primary observations, because a broken vantage says nothing about the server. It is never a vote for blocked or down. It gates even when it is not marked as a verdict check; it must be endpoint-scoped, and its `probe_labels` must name the same tuple as a primary check in the profile, or the profile is refused when it is saved. |
+| `self` | A server-scoped check of the server itself (the built-in self-check). A failure makes a working server degraded and corroborates down. It must be server-scoped: at endpoint scope it would cancel a passing primary probe instead of degrading the server, so the profile is refused when it is saved. |
+| `informational` | Shown, never counted. |
+
+A **data source** is a base URL of a Prometheus-compatible server, authenticated with an optional basic user/password or bearer token, an optional custom CA and optional tenancy headers. Credentials and the CA are sealed in the vault. Proxier calls `/api/v1/query` with an instant query, refuses redirects (a redirect is never followed, so a credential cannot travel to another origin), checks every resolved address against SSRF rules on every dial (so a rebinding hostname cannot slip past), and bounds the timeout, the response size and the number of series. At most 2 queries per source and 8 overall run at once; the checks of one round share an answer when they ask the same source the same question. Several sources may be configured; a check names one of them. A source's last success or error is shown on the Health tab. An unreachable source is a source outage, not a server failure.
+
+Query templates see only `{{.Server.Name}}`, `{{.Server.Country}}`, `{{.Server.IP}}`, `{{.Server.ProxyHostname}}`, `{{.Server.ManagementHostname}}`, `{{.Endpoint.Key}}`, `{{.Endpoint.Host}}`, `{{.Endpoint.Port}}`, `{{.Endpoint.TargetIP}}` and `{{.Generation}}`, and the only function is `{{promqlQuote ...}}`, which produces a quoted PromQL string. A template that names another field fails validation when the profile is saved.
+
+The **verdict** of a distributed server is evaluated per endpoint and then over the server:
+
+1. Freshness uses the measurement time (the observed-at query, or the sample's own timestamp when `raw_fresh` is set), not the fetch time. A measurement older than the check's maximum age is unknown.
+2. A probe is a label tuple (`probe_labels`); `expected_probes` declare the inventory. One probe is one vote however many checks or sources report it, so HA replicas and overlapping sources cannot inflate a quorum. Two checks that report different statuses for the same probe tuple are in conflict: the probe is unresolved rather than a vote for either side, and it then counts neither as a success nor as a failure. The tuple is therefore also the vote's identity — two primary checks that ask *different* questions about one vantage need different `probe_labels` (add a label such as `check="payload"`), and a profile where two primary checks share a tuple but differ in query, observed-at, identity, raw freshness or condition is refused when it is saved, because such a pair can only ever cancel itself out. A measurement that is missing, stale, or from an older health generation is unknown. A failed query or a source error produces unknown rows, never failures.
+3. Each endpoint needs enough primary observations: at least `min_primary_observations` and at least `min_primary_coverage` of the expected probes. Below that its state is unknown. A probe whose `probe-control` check failed is not counted at all. `min_primary_coverage` is a floor in [0,1]; 0 means no coverage requirement, for a profile without an expected-probe inventory.
+4. A primary success ratio at or above `healthy_success_ratio` is healthy; below `failure_success_ratio` is a failure; in between is degraded. A failure becomes blocked only when at least `min_control_success` `reference` probes succeed, and down only when at least `min_control_observations` `reference` probes fail and the server's own checks also fail. Reference evidence below `min_reference_observations` counts for nothing, so a lone control probe cannot decide a server.
+5. A server with one healthy endpoint and one failing endpoint is degraded. Every endpoint failing is blocked only when the control evidence says the server works abroad, and down only when the server's own checks also fail. Otherwise it is unknown, not down.
+6. A profile's policy may require a server-scoped failure before down, and a metric `warn` may make the server degraded without a failed probe.
+
+A candidate becomes the server's state only after the same candidate appears in **distinct rounds** (`confirm_rounds`). Re-evaluating the same measurements does not advance the count: the round must have a newer watermark, and the watermark is the **least-new** measurement the round decided on. A new round therefore needs a new quorum — every deciding probe, and every endpoint, must have moved — so one probe refreshing while the others are re-read is not a new round. A refreshed control or probe-control series never counts. A pause, a changed host key, the first state after unknown and "no check can decide" apply at once, as above. Every state change records `server.health_changed`; a change that does not alter the state records nothing.
+
+When no endpoint has usable evidence — every measurement expired, no source answering — the server becomes **unknown** at once. Expired evidence never preserves a healthy verdict indefinitely, and unknown is never down, so a monitoring outage still cannot lower a verdict.
+
+The built-in checks are adapters into the same evidence when their switch is on: a fresh **self-check** is one server-scoped self observation (a failure turns healthy probes into degraded, and a changed host key makes the server unknown at once), and a fresh **proxy test** is one home primary observation per endpoint. The proxy test is optional evidence on purpose: when home cannot run it, independent Prometheus probes still decide, so a local outage never vetoes remote evidence. The external check and the reference check remain independent evidence types and do not feed the distributed arithmetic unless a PromQL control check names the same network.
+
+The reference check is a probe of home's own internet, and it is the evidence behind the stored home state. A profile that switches it off does not freeze the verdict on a stale value: the stored state is ignored for that server.
+
+For a server on a `distributed` profile the one-minute `servers.dist_round` schedule queues a poll-and-evaluate job, and the ordinary round still queues the built-in checks that are on. Both paths evaluate through the distributed evaluator. A check's `interval` is honoured against its last fetch, so it can be longer than a minute but never shorter: the round is the finest cadence. `Run checks now` queues exactly the enabled pieces (PromQL poll, built-in checks, external check within its budget) and the page says when no source is enabled. The previous-IP test, external check, self-check, proxy test and reference check are not queued, run or waited for when their switch is off; SSH stats keep their own switch.
+
+### The Health tab with a distributed profile
+
+The matrix and timeline above stay. A separate block shows the effective profile (and whether it is set for this server), each source with its state and last answer, the checks with scope and role, and the newest per-probe measurements with their status, measurement age and metric values. The Settings pages are **Settings → Integrations → Monitoring** (sources) and **Settings → Servers → Health monitoring** (profiles and assignment); both are for members with `settings: manage`. Server identity stays behind `servers: view` (ADR 0018): a member who manages Settings without it sees no server names on those pages, and assigning or previewing against a server answers 403. The measurement list is paged. The profile editor's **Preview** runs its checks against the live sources for one chosen server and shows the rendered, normalized rows. A preview stores no observation, source status or verdict, so a draft query cannot change health before it is saved.
+
 ## Rules
 
 - Only active servers have health. Provisioning, failed and retired servers show their lifecycle state instead.
@@ -95,6 +142,8 @@ The server changes health state after the same candidate appears in 2 consecutiv
 - Proxy fails and the self-check has no fresh result, no external data → `unknown` ("not enough data").
 - Proxy passes but SSH is unreachable → `degraded` ("the proxy works, but SSH is unreachable").
 - One failed proxy test followed by the round's self-check (which sees the same result) and then a passing test → still `healthy`; only the first evaluation of a new proxy round counts.
+- Ten polls that read the same measurement time → the candidate count does not move; a second new measurement confirms once and a later round does not confirm again.
+- A profile editor preview with a broken query → an error or unknown rows in the preview only; the server's stored health, observations and source status stay as they were.
 - Proxy fails, SSH times out, 0/3 nodes abroad connect → `down` ("unreachable").
 - Proxy fails, SSH works, the xray container is exited → `down` ("stack broken: xray container not running").
 - Proxy passes but takes 2.4 s to first byte → `degraded`, with no notification by default.
@@ -113,6 +162,38 @@ The server changes health state after the same candidate appears in 2 consecutiv
 - A host key changed on the server → `unknown` with "host key changed", plus the security notification. No `down`.
 - A server with two endpoints where one fails and one passes → `degraded` ("Endpoint backup fails").
 - A healthy server's IP changes → `unknown`; an evaluation that has only the results from before the change stays `unknown`, and the new IP's first passing round → `healthy`.
+- A profile disables the external check → no external check is scheduled, queued, run by **Run checks now** or started as a fallback; the verdict stops leaning on it.
+- A profile disables SSH stats but keeps the self-check → the self-check still runs on its SSH session, and no stat is collected.
+- A PromQL source times out → the check's observations are unknown, the source is shown as unreachable, and the server's state does not become down because of it.
+- A probe reports a value older than the check's maximum age, while the source answers now → unknown, not a failure.
+- One of two expected probes is missing → coverage is below the minimum, so the endpoint is unknown.
+- The same measurement is re-evaluated a minute later → the confirmation count does not grow; a newer measurement is needed.
+- One probe of a two-probe quorum reports a new measurement while the other is re-read → not a new round: the watermark is the least-new measurement that decided the candidate.
+- Two sources return different values for the same probe tuple → unknown, not a vote for either; the probe counts as neither a success nor a failure, so it does not drag the success ratio down.
+- Every probe fails but the server's self check is missing → unknown, not down.
+- Reference probes succeed in Russia while primary probes fail → blocked, not down.
+- A probe's `probe-control` check fails while its primary check also fails → that probe is excluded and the verdict comes from the other probes; if none is left, unknown, never down.
+- A `probe-control` check passes while every primary probe fails → unknown, not blocked: probe control says the vantage worked, not that the server works.
+- A profile requires two reference observations and only one reference probe answers → its evidence counts for nothing, so the server stays unknown.
+- Two checks of one round ask the same source the same question → the source is asked once and both checks read the same answer.
+- A source is busy with other servers' checks → a new query waits for its slot instead of piling onto it.
+- An observation older than the 30-day retention → removed by the hourly rollup with the old check results.
+- Every measurement expires while the server was healthy → unknown, not a healthy verdict kept forever.
+- A profile switches the reference check off while home is recorded offline → the verdict is decided again instead of staying frozen, and recovers through the usual confirmation rounds.
+- The proxy test is on but home produced no result (an outage) while a Prometheus primary probe passes → healthy, not unknown: the missing local observation is not a veto.
+- A refreshed reference series while the primary measurement is unchanged → the confirmation count does not move; only a new primary measurement is a new round.
+- A profile with a query template naming a field outside the context → refused when the profile is saved.
+- A probe-control check whose `probe_labels` match no primary check → refused when the profile is saved.
+- A server-scoped probe-control check, or an endpoint-scoped `self` check → refused when the profile is saved.
+- Two primary checks share a probe tuple but ask different questions (another query or condition) → refused when the profile is saved, with a message to give them different `probe_labels`; the same question from two sources (HA replicas) is accepted and stays one vote.
+- Two primary checks of one profile disagree on one probe tuple at poll time → that probe is unresolved, and it counts as neither a success nor a failure, so it cannot drag a partly working server into degraded.
+- A source deleted while its older observations are still inside the retention → its own measurements go with it, and the page does not show a foreign-key error.
+- The Health tab's measurement list is longer than one page → it is paged, not truncated.
+- One endpoint passes and another fails → degraded, with the failing endpoint in the reason.
+- A metric crosses its `warn` value while every probe passes → degraded when the profile says so, healthy otherwise.
+- A profile assignment or an endpoint replacement bumps the health generation → old observations no longer count and the server becomes unknown until new ones arrive.
+- A member without `settings: manage` opens the monitoring settings → 403; without `servers: view` they cannot read the Health tab.
+- A member with `settings: manage` but only `servers: view` opens the monitoring settings → the pages open, the server list and the preview are readable, and **Assign a profile** is neither offered nor accepted (403): assigning writes a server's configuration.
 
 ## AI services
 

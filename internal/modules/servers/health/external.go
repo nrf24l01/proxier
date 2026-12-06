@@ -13,6 +13,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/checkhost"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
@@ -91,6 +92,10 @@ func (s *Service) externalStep(ctx context.Context, r *jobs.Run) error {
 	p, err := s.payloadOf(r)
 	if err != nil {
 		return err
+	}
+	if !s.allows(ctx, p.ServerID, dist.BuiltinExternal) {
+		p.Skipped = "the external check is off in the server's profile"
+		return r.SavePayload(ctx, p)
 	}
 	srv, err := store.GetServer(ctx, s.DB.R, p.ServerID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -220,17 +225,23 @@ func (s *Service) externalRoundStep(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	for i, id := range ids {
+	profiles := s.fleetProfiles(ctx, ids)
+	queued := 0
+	for _, id := range ids {
+		if !profiles[id].Enabled(dist.BuiltinExternal) {
+			continue
+		}
 		err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-			_, err := s.enqueueExternal(ctx, tx, id, ExternalScheduled, time.Duration(i)*10*time.Second, r.Info().Actor())
+			_, err := s.enqueueExternal(ctx, tx, id, ExternalScheduled, time.Duration(queued)*10*time.Second, r.Info().Actor())
 			return err
 		})
 		if err != nil {
 			return err
 		}
+		queued++
 	}
 	s.Jobs.Kick()
-	r.Log().Info("Queued external checks for %d servers", len(ids))
+	r.Log().Info("Queued external checks for %d of %d servers", queued, len(ids))
 	return nil
 }
 

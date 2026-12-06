@@ -53,7 +53,7 @@ Each module registers, at startup:
 | Routes of its area (checked against the member's grant) and public routes | `/servers/...` on `servers`; subscriptions owns `/s/{token}` |
 | Navigation entries and dashboard widgets | "Servers", fleet health widget |
 | Job types: the queue, the resource key, retry policy, steps | `servers.provision` on queue `provisioning` |
-| Schedules (periodic jobs) with defaults that Settings can change | self-check every 5 min |
+| Schedules (periodic jobs) with defaults that Settings can change | self-check every 5 min; the Prometheus poll every minute |
 | Event types it records, with default notification on/off and message text | `server.health_changed` |
 | Event subscriptions (reactions to other modules' events) | subscriptions reacts to `server.retired` |
 | Settings sections | Health thresholds |
@@ -104,7 +104,7 @@ All long or remote work runs as **jobs** stored in SQLite, so they survive resta
   | Queue | Jobs | Concurrency |
   |---|---|---|
   | `provisioning` | provision, redeploy, upgrade, rotate, restart stack, update images, retire | 2 |
-  | `checks` | self-check + stats, proxy test, external check, reference check | 8 |
+  | `checks` | self-check + stats, proxy test, external check, reference check, Prometheus poll | 8 |
   | `routers` | router sync, drift check, connection test | 2 |
   | `refresh` | upstream refresh, catalog refresh and index | 2 |
   | `discovery` | discovery run | 1 |
@@ -184,6 +184,7 @@ Unknown tokens receive the same plain `404` as unknown public paths. Request and
 | The zone's nameservers (`*.ns.cloudflare.com`) | DNS propagation wait: the record is served before a resolver is asked | DNS, port 53 (UDP, then TCP) |
 | IP country lookup (`https://ipinfo.io/{ip}/country` by default) | the country suggested for a new server (its IP); the country of each network that fetched a link (the network's first address, never the person's own; once a month per network) | HTTPS; settings `servers.ip_country_url`, `subscriptions.network_country_url` (empty turns each off) |
 | Reference sites (one domestic, one foreign) | reference checks | HTTPS |
+| Prometheus-compatible sources (configured on Settings → Integrations → Monitoring) | distributed health checks | HTTPS (HTTP allowed for a private lab source); instant queries only, redirects refused, every dial checked against the address policy |
 
 ## Security model (summary)
 

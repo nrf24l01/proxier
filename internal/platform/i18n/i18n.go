@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Lang is a supported language.
@@ -42,11 +43,30 @@ type Catalog struct {
 	mu    sync.RWMutex
 	msgs  map[string]Message
 	owner map[string]string
+	now   func() time.Time
 }
 
 // NewCatalog returns an empty catalog.
 func NewCatalog() *Catalog {
 	return &Catalog{msgs: map[string]Message{}, owner: map[string]string{}}
+}
+
+// SetNow makes the localizers this catalog hands out read now as the current
+// time: a test moves the display clock with the same value it gives the app,
+// so a fixture's fixed date does not age against the wall clock.
+func (c *Catalog) SetNow(now func() time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = now
+}
+
+func (c *Catalog) clock() func() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.now == nil {
+		return time.Now
+	}
+	return c.now
 }
 
 var placeholder = regexp.MustCompile(`\{([a-z_][a-z0-9_]*)\}`)

@@ -33,5 +33,13 @@ templ serversSettingsPage(s ui.Shell, pages []ui.SettingsPage, sec settings.Sect
 			</div>
 		}
 		@ui.SettingsForm(sec, v.Values, v.Errs, "/settings/servers")
+		<section class="form">
+			<h3>{ i18n.T(ctx, "settings.servers.health") }</h3>
+			<p class="subtle">{ i18n.T(ctx, "servers.settings.health_note") }</p>
+			<div class="form-actions">
+				<a class="pc-btn" href="/settings/servers/health">{ i18n.T(ctx, "health.mon.profiles.list") }</a>
+				<a class="pc-btn" href="/settings/integrations/health">{ i18n.T(ctx, "health.mon.sources.list") }</a>
+			</div>
+		</section>
 	}
 }

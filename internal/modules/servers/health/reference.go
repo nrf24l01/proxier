@@ -92,6 +92,10 @@ func anyOK(ps []RefProbe) bool {
 // recovery notify) and, on the way back, clears every candidate run so
 // results from before the outage cannot confirm anything.
 func (s *Service) referenceStep(ctx context.Context, r *jobs.Run) error {
+	if !s.referenceEnabled(ctx) {
+		r.Log().Info("The reference check is off in the default profile")
+		return nil
+	}
 	ids, err := store.CheckableServerIDs(ctx, s.DB.R)
 	if err != nil {
 		return err

@@ -12,6 +12,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy"
 	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
@@ -49,8 +50,14 @@ func (s *Service) ResetForIPChange(ctx context.Context, tx *sqlx.Tx, id int64, a
 
 // QueueAfterIPChange queues the checks of a server's new IP in tx: the
 // self-check behind the change job, which holds the server's key; the proxy
-// test, the previous IP test and an on-demand external check (within its
-// budget) after AfterChangeDelay. A paused server's resume starts them.
+// test after AfterChangeDelay; and, when their switches are on, the previous IP
+// test and an on-demand external check (within its budget). A paused server's
+// resume starts them.
+//
+// The self-check and the proxy test are lifecycle verification of the new IP:
+// they run even with their periodic switches off, because the change has to be
+// confirmed before it is trusted. The previous IP test and the external check
+// are periodic evidence, so a disabled category is not queued here either.
 func (s *Service) QueueAfterIPChange(ctx context.Context, tx *sqlx.Tx, id int64, actor string) error {
 	h, err := store.GetHealth(ctx, tx, id)
 	if err != nil {
@@ -59,6 +66,12 @@ func (s *Service) QueueAfterIPChange(ctx context.Context, tx *sqlx.Tx, id int64,
 	if h.State != "active" || h.Retiring || !h.PausedUntil.IsZero() {
 		return nil
 	}
+	// The profile is read through the same transaction: a read on the separate
+	// reader connection inside a write transaction is what the module rules
+	// forbid.
+	profile := s.effectiveProfileQ(ctx, tx, id)
+	previousOn := profile.Enabled(dist.BuiltinPreviousIP)
+	externalOn := profile.Enabled(dist.BuiltinExternal)
 	sid := strconv.FormatInt(id, 10)
 	if _, err := s.Jobs.Enqueue(ctx, tx, jobs.Request{
 		Type: JobSelfcheck, ResourceKey: serverKey(id), CoalescingKey: "selfcheck:" + sid,
@@ -73,8 +86,13 @@ func (s *Service) QueueAfterIPChange(ctx context.Context, tx *sqlx.Tx, id int64,
 	}); err != nil {
 		return err
 	}
-	if err := s.enqueuePrevious(ctx, tx, id, delay, actor); err != nil {
-		return err
+	if previousOn {
+		if err := s.enqueuePrevious(ctx, tx, id, delay, actor); err != nil {
+			return err
+		}
+	}
+	if !externalOn {
+		return nil
 	}
 	cfg, err := s.Config(ctx)
 	if err != nil {
@@ -110,13 +128,19 @@ func (s *Service) previousRoundStep(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
+	profiles := s.fleetProfiles(ctx, ids)
+	queued := 0
 	for _, id := range ids {
+		if !profiles[id].Enabled(dist.BuiltinPreviousIP) {
+			continue
+		}
 		if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error { return s.enqueuePrevious(ctx, tx, id, 0, r.Info().Actor()) }); err != nil {
 			return err
 		}
+		queued++
 	}
 	s.Jobs.Kick()
-	r.Log().Info("Queued previous IP tests for %d servers", len(ids))
+	r.Log().Info("Queued previous IP tests for %d of %d servers", queued, len(ids))
 	return nil
 }
 
@@ -161,6 +185,10 @@ func (s *Service) previousTestStep(ctx context.Context, r *jobs.Run) error {
 	p, err := s.payloadOf(r)
 	if err != nil {
 		return err
+	}
+	if !s.allows(ctx, p.ServerID, dist.BuiltinPreviousIP) {
+		r.Log().Info("Skipped: the previous IP check is off in the server's profile")
+		return nil
 	}
 	busy, err := s.Jobs.BusyExcept(ctx, serverKey(p.ServerID), JobSelfcheck)
 	if err != nil {

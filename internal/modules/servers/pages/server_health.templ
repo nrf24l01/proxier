@@ -72,6 +72,9 @@ templ healthPage(s ui.Shell, v healthView) {
 			@aiArea(v.AI, true, s.Grant.Can(access.Settings, access.LevelManage))
 		}
 		@healthMatrix(v)
+		if v.Dist != nil {
+			@distArea(v)
+		}
 		if !v.AI.Enabled {
 			@aiArea(v.AI, false, s.Grant.Can(access.Settings, access.LevelManage))
 		}
@@ -161,3 +164,121 @@ templ matrixBody(v healthView) {
 	}
 }
 
+
+// distArea is the distributed monitoring block: the effective profile, its
+// data sources and the newest per-probe measurements.
+templ distArea(v healthView) {
+	@ui.Area(i18n.T(ctx, "health.mon.area"), "") {
+		<div class="area-body">
+			<p class="subtle">
+				{ i18n.T(ctx, "health.mon.profile_line", i18n.Args{"profile": v.Dist.Profile, "type": v.Dist.Type}) }
+				if v.Dist.Overridden != "" {
+					<span> · { v.Dist.Overridden }</span>
+				}
+			</p>
+			<h3>{ i18n.T(ctx, "health.mon.sources.list") }</h3>
+			if v.Dist.SourceNote != "" {
+				<div class="form">
+					@ui.Alert("gold", "status") {
+						{ v.Dist.SourceNote }
+					}
+				</div>
+			}
+			if len(v.Dist.Sources) == 0 {
+				<p class="subtle">{ i18n.T(ctx, "health.mon.sources.none") }</p>
+			} else {
+				<table class="tbl">
+					<thead>
+						<tr>
+							<th>{ i18n.T(ctx, "health.mon.key") }</th>
+							<th>{ i18n.T(ctx, "health.mon.source_state") }</th>
+							<th>{ i18n.T(ctx, "health.mon.when") }</th>
+							<th>{ i18n.T(ctx, "health.mon.error") }</th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, src := range v.Dist.Sources {
+							<tr>
+								<td>{ src.Name }</td>
+								<td><span title={ src.At }>@ui.Status(src.Status, i18n.T(ctx, "health.mon.source."+src.Status))</span></td>
+								<td class="subtle">{ src.Ago }</td>
+								<td class="subtle">{ src.Error }</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			}
+			<h3>{ i18n.T(ctx, "health.mon.checks.list") }</h3>
+			if len(v.Dist.Checks) == 0 {
+				<p class="subtle">{ i18n.T(ctx, "health.mon.checks.none") }</p>
+			} else {
+				<table class="tbl">
+					<thead>
+						<tr>
+							<th>{ i18n.T(ctx, "health.mon.check") }</th>
+							<th>{ i18n.T(ctx, "health.mon.scope") }</th>
+							<th>{ i18n.T(ctx, "health.mon.role") }</th>
+							<th>{ i18n.T(ctx, "health.mon.enabled") }</th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, c := range v.Dist.Checks {
+							<tr>
+								<td>{ c.Name }</td>
+								<td>{ c.Scope }</td>
+								<td>{ c.Role }</td>
+								<td>
+									if c.Enabled {
+										@ui.Status("ok", i18n.T(ctx, "health.mon.on"))
+									} else {
+										@ui.Status("unknown", i18n.T(ctx, "health.mon.off"))
+									}
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			}
+			<h3>{ i18n.T(ctx, "health.mon.observations") }</h3>
+			if len(v.Dist.Observations) == 0 {
+				<p class="subtle">{ i18n.T(ctx, "health.mon.observations_none") }</p>
+			} else {
+				<table class="tbl">
+					<thead>
+						<tr>
+							<th>{ i18n.T(ctx, "health.mon.endpoint") }</th>
+							<th>{ i18n.T(ctx, "health.mon.check") }</th>
+							<th>{ i18n.T(ctx, "health.mon.probe") }</th>
+							<th>{ i18n.T(ctx, "health.mon.result") }</th>
+							<th>{ i18n.T(ctx, "health.mon.measured") }</th>
+							<th>{ i18n.T(ctx, "health.mon.metrics") }</th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, o := range v.Dist.Observations {
+							<tr>
+								<td>{ o.Endpoint }</td>
+								<td>{ o.Check }</td>
+								<td>{ o.Probe }</td>
+								<td><span title={ o.Detail }>@ui.Status(o.Kind, i18n.T(ctx, "health.mon.result."+o.Status))</span></td>
+								<td class="subtle"><span title={ o.At }>{ o.Ago }</span></td>
+								<td class="mono sm">{ o.Metrics }</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+				if v.Dist.Pages > 1 {
+					<div class="form-actions">
+						<span class="subtle">{ i18n.T(ctx, "health.mon.page", i18n.Args{"page": v.Dist.Page, "pages": v.Dist.Pages, "total": v.Dist.Total}) }</span>
+						if v.Dist.Newer != "" {
+							<a class="pc-btn pc-sm" href={ templ.SafeURL(v.Dist.Newer) }>{ i18n.T(ctx, "health.mon.newer") }</a>
+						}
+						if v.Dist.Older != "" {
+							<a class="pc-btn pc-sm" href={ templ.SafeURL(v.Dist.Older) }>{ i18n.T(ctx, "health.mon.older") }</a>
+						}
+					</div>
+				}
+			}
+		</div>
+	}
+}

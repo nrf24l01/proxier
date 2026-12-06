@@ -135,6 +135,16 @@ func TestDates(t *testing.T) {
 	}
 }
 
+// The catalog's clock, not the wall clock, dates what a localizer it hands out
+// renders: a test that moves the app's clock keeps fixed fixtures from ageing.
+func TestCatalogClockDatesLocalizers(t *testing.T) {
+	cat := NewCatalog()
+	cat.SetNow(func() time.Time { return time.Date(2026, 10, 7, 12, 5, 0, 0, time.UTC) })
+	if got := cat.Localizer(EN, nil).Ago(time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)); got != "5 min ago" {
+		t.Errorf("Ago = %q, want %q", got, "5 min ago")
+	}
+}
+
 func TestAgoPastAndFuture(t *testing.T) {
 	now := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }

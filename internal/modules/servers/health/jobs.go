@@ -8,6 +8,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 )
@@ -69,6 +70,8 @@ func (s *Service) JobTypes() []jobs.Type {
 		typ(JobNodes, jobs.Maintenance, step("refresh", s.nodesStep)),
 		typ(JobPreviousRound, jobs.Checks, step("enqueue", s.previousRoundStep)),
 		typ(JobPreviousTest, jobs.Checks, step("test", s.previousTestStep)),
+		typ(JobDistRound, jobs.Checks, step("poll", s.distPollStep), step("evaluate", s.distEvaluateStep)),
+		typ(JobDistRoundAll, jobs.Checks, step("enqueue", s.distRoundStep)),
 	}
 }
 
@@ -87,24 +90,32 @@ func (s *Service) Schedules() []jobs.Schedule {
 		{Name: "servers.checkhost_nodes", At: "04:10", Request: req(JobNodes, "nodes")},
 		{Name: "servers.reminders", Every: time.Hour, Request: req(JobReminders, "reminders")},
 		{Name: "servers.stats_rollup", Every: time.Hour, Request: req(JobStatsRollup, "rollup")},
+		{Name: "servers.dist_round", Every: time.Minute, Jitter: 10 * time.Second, Request: req(JobDistRoundAll, "dist_round")},
 	}
 }
 
-// enqueueRound queues a server's self-check now and its proxy test ProxyDelay
-// later, in tx. The self-check skips a server a mutating job is busy with; then
-// the proxy test is not queued either (it would skip itself). It reports
-// whether the server was skipped.
-func (s *Service) enqueueRound(ctx context.Context, tx *sqlx.Tx, id int64, actor string, proxyDelay time.Duration) (skipped bool, err error) {
+// enqueueRound queues the enabled built-in checks. The caller passes the
+// profile's switches because it reads the profile outside the write
+// transaction. A disabled check is not queued at all, so no job exists to run
+// it manually or as a fallback. The self-check skips a server a mutating job
+// is busy with; then the proxy test is not queued either (it would skip
+// itself), and the caller sees the skip.
+func (s *Service) enqueueRound(ctx context.Context, tx *sqlx.Tx, id int64, actor string, proxyDelay time.Duration, selfOn, statsOn, proxyOn bool) (skipped bool, err error) {
 	sid := strconv.FormatInt(id, 10)
-	_, err = s.Jobs.Enqueue(ctx, tx, jobs.Request{
-		Type: JobSelfcheck, ResourceKey: serverKey(id), SkipIfBusy: true, CoalescingKey: "selfcheck:" + sid,
-		Payload: payload{ServerID: id}, CreatedBy: actor,
-	})
-	if errors.Is(err, jobs.ErrSkipped) {
-		return true, nil
+	if selfOn || statsOn {
+		_, err = s.Jobs.Enqueue(ctx, tx, jobs.Request{
+			Type: JobSelfcheck, ResourceKey: serverKey(id), SkipIfBusy: true, CoalescingKey: "selfcheck:" + sid,
+			Payload: payload{ServerID: id}, CreatedBy: actor,
+		})
+		if errors.Is(err, jobs.ErrSkipped) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
 	}
-	if err != nil {
-		return false, err
+	if !proxyOn {
+		return false, nil
 	}
 	// No resource key: a queued self-check on the same key would make SkipIfBusy
 	// refuse it. The proxy test asks Busy when it starts instead.
@@ -121,11 +132,20 @@ func (s *Service) roundStep(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
+	profiles := s.fleetProfiles(ctx, ids)
 	queued := 0
 	for _, id := range ids {
+		// Each built-in follows the server's effective profile. A distributed
+		// profile can keep some of them on; the Prometheus round runs on its own
+		// schedule and does not depend on this one. The profiles are resolved
+		// once for the whole fleet, not once per server.
+		selfOn, statsOn, proxyOn := profiles[id].Enabled(dist.BuiltinSelf), profiles[id].StatsSSH, profiles[id].Enabled(dist.BuiltinProxy)
+		if !selfOn && !statsOn && !proxyOn {
+			continue
+		}
 		var skipped bool
 		err := s.DB.Write(ctx, func(tx *sqlx.Tx) (err error) {
-			skipped, err = s.enqueueRound(ctx, tx, id, r.Info().Actor(), s.ProxyDelay)
+			skipped, err = s.enqueueRound(ctx, tx, id, r.Info().Actor(), s.ProxyDelay, selfOn, statsOn, proxyOn)
 			return err
 		})
 		if err != nil {
@@ -153,5 +173,5 @@ func (s *Service) evaluateStep(ctx context.Context, r *jobs.Run) error {
 		r.Log().Info("Nothing to evaluate: %s", p.Skipped)
 		return nil
 	}
-	return s.Evaluate(ctx, p.ServerID, r.Info().Actor())
+	return s.EvaluateDistributed(ctx, p.ServerID, r.Info().Actor())
 }

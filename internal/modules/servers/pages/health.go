@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
 	"github.com/tikhonp/proxier/internal/modules/servers/health"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
@@ -93,6 +95,34 @@ type healthView struct {
 	Ago          func(time.Time) string
 	// Previous are the server's previous IPs, tested from home.
 	Previous []previousRow
+	// Dist is the distributed monitoring block when the effective profile is
+	// distributed; nil otherwise.
+	Dist *distHealthView
+}
+
+type distSourceRow struct {
+	Key, Name string
+	Enabled   bool
+	OK        bool
+	Status    string
+	Ago, At   string
+	Error     string
+}
+
+type distObsRow struct {
+	Endpoint, Check, Probe, Status, Kind string
+	Ago, At, Metrics, Detail             string
+}
+
+type distHealthView struct {
+	Profile, Type, Overridden string
+	Checks                    []dist.Check
+	Sources                   []distSourceRow
+	Observations              []distObsRow
+	SourceNote                string
+	// Paging: a long measurement list is shown page by page, not truncated.
+	Page, Pages, Total int
+	Newer, Older       string
 }
 
 type legendRow struct{ Kind, Word, Duration string }
@@ -114,7 +144,7 @@ func (h *handler) healthTab(c *echo.Context) error {
 		return web.Redirect(c, serverHref(s.ID))
 	}
 	ctx := c.Request().Context()
-	v, err := h.buildHealth(ctx, s, c.QueryParam("range"))
+	v, err := h.buildHealth(ctx, s, c.QueryParam("range"), c.QueryParam("obs"))
 	if err != nil {
 		return err
 	}
@@ -128,7 +158,7 @@ func (h *handler) healthTab(c *echo.Context) error {
 	return web.Render(c, http.StatusOK, healthPage(h.shell(c, s.Name+" · "+i18n.T(ctx, "servers.tab.health"), "/servers"), v))
 }
 
-func (h *handler) buildHealth(ctx context.Context, s store.Server, rangeParam string) (healthView, error) {
+func (h *handler) buildHealth(ctx context.Context, s store.Server, rangeParam, obsParam string) (healthView, error) {
 	loc := i18n.From(ctx)
 	now := h.Health.Now()
 	v := healthView{serverView: h.headView(ctx, s), Ago: loc.Ago}
@@ -171,10 +201,88 @@ func (h *handler) buildHealth(ctx context.Context, s store.Server, rangeParam st
 	if v.Previous, err = h.previousRows(ctx, s, now); err != nil {
 		return v, err
 	}
+	if err := h.buildDist(ctx, s, obsParam, &v); err != nil {
+		return v, err
+	}
 	return v, h.buildTimeline(ctx, s, hr, now, rangeParam, &v)
 }
 
 func formatMS(ms int) string { return strconv.Itoa(ms) + " ms" }
+
+// buildDist adds the distributed monitoring block when the effective profile
+// is distributed. Legacy profiles keep the matrix above unchanged.
+func (h *handler) buildDist(ctx context.Context, s store.Server, obsParam string, v *healthView) error {
+	page, _ := strconv.Atoi(obsParam)
+	d, err := h.Health.DistRead(ctx, s.ID, page)
+	if err != nil {
+		return err
+	}
+	if d.Profile.Type != "distributed" || h.Health.Dist == nil {
+		return nil
+	}
+	loc := i18n.From(ctx)
+	out := &distHealthView{Profile: d.Profile.Name, Type: d.Profile.Type, Checks: d.Profile.Checks,
+		Page: d.Page, Pages: d.Pages, Total: d.Total}
+	if d.Page > 1 {
+		out.Newer = serverHref(s.ID) + "/health?obs=" + strconv.Itoa(d.Page-1)
+	}
+	if d.Page < d.Pages {
+		out.Older = serverHref(s.ID) + "/health?obs=" + strconv.Itoa(d.Page+1)
+	}
+	if d.Overridden {
+		out.Overridden = i18n.T(ctx, "health.mon.overridden")
+	}
+	enabled := 0
+	for _, src := range d.Sources {
+		row := distSourceRow{Key: src.Key, Name: src.Name, Enabled: src.Enabled, Status: "unknown"}
+		if src.Enabled {
+			enabled++
+		}
+		if st, ok := d.SourceState[src.ID]; ok {
+			row.OK, row.Error = st.OK, st.Error
+			row.Ago, row.At = loc.Ago(st.At.Time), loc.Time(st.At.Time)
+			if st.OK {
+				row.Status = "ok"
+			} else {
+				row.Status = "broken"
+			}
+		}
+		out.Sources = append(out.Sources, row)
+	}
+	if enabled == 0 {
+		out.SourceNote = i18n.T(ctx, "health.mon.no_sources")
+	}
+	for _, o := range d.Observations {
+		kind := "unknown"
+		switch o.Status {
+		case dist.Pass:
+			kind = "ok"
+		case dist.Fail:
+			kind = "broken"
+		}
+		metrics := ""
+		names := make([]string, 0, len(o.Metrics))
+		for name := range o.Metrics {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			m := o.Metrics[name]
+			unit := ""
+			if m.Unit != "" {
+				unit = " " + m.Unit
+			}
+			metrics += fmt.Sprintf("%s=%g%s ", name, m.Value, unit)
+		}
+		out.Observations = append(out.Observations, distObsRow{
+			Endpoint: o.EndpointKey, Check: o.CheckKey, Probe: o.Probe, Status: o.Status, Kind: kind,
+			Ago: loc.Ago(o.ObservedAt.Time), At: loc.Time(o.ObservedAt.Time),
+			Metrics: strings.TrimSpace(metrics), Detail: o.Detail,
+		})
+	}
+	v.Dist = out
+	return nil
+}
 
 func (h *handler) buildMatrix(ctx context.Context, s store.Server, now time.Time, v *healthView) error {
 	loc := i18n.From(ctx)

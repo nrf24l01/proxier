@@ -94,6 +94,7 @@ func New(t *testing.T, o Options) *Site {
 	s := &Site{T: t, App: app, Now: time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)}
 	app.Auth.Params = auth.Params{Memory: 1024, Time: 1, Threads: 1}
 	app.Auth.Now = func() time.Time { return s.Now }
+	app.I18n.SetNow(func() time.Time { return s.Now })
 	app.Auth.Sleep = func(context.Context, time.Duration) {}
 	s.Handler = app.HTTP()
 	if !o.NoMember {

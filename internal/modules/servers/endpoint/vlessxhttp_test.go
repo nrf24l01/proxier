@@ -2,6 +2,7 @@ package endpoint_test
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -181,5 +182,215 @@ func TestMaskedURI(t *testing.T) {
 	}
 	if _, err := endpoint.MaskedURI(e); err == nil {
 		t.Error("an unknown type has a masked URI")
+	}
+}
+
+func TestXHTTPExtraRoundTrip(t *testing.T) {
+	raw := `{"xPaddingBytes":"100-1000","xmux":{"maxConnections":2,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":30},"noGRPCHeader":false}`
+	e := seedEndpoint()
+	e.Params["extra"] = raw
+	typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+	if errs := typ.Check(rendered(func(r *render.RenderedEndpoint) { r.Params["extra"] = raw })); len(errs) != 0 {
+		t.Fatalf("extra refused: %v", errs)
+	}
+	uri := typ.URI(e)
+	if strings.Count(uri, "&extra=") != 1 {
+		t.Fatalf("extra appears once? %s", uri)
+	}
+	// exactly one escaping pass: extracting and unescaping gives the object
+	part := uri[strings.Index(uri, "&extra=")+len("&extra="):]
+	if i := strings.IndexAny(part, "#&"); i >= 0 {
+		part = part[:i]
+	}
+	decoded, err := url.QueryUnescape(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(decoded), &got); err != nil {
+		t.Fatalf("extra is not JSON after one unescape: %q: %v", decoded, err)
+	}
+	if got["xPaddingBytes"] != "100-1000" {
+		t.Errorf("padding: %+v", got)
+	}
+	xmux := got["xmux"].(map[string]any)
+	if xmux["cMaxReuseTimes"] != float64(0) || xmux["hKeepAlivePeriod"] != float64(30) {
+		t.Errorf("xmux loses zero or number: %+v", xmux)
+	}
+	if got["noGRPCHeader"] != false {
+		t.Errorf("explicit false is lost: %+v", got)
+	}
+
+	// the native config keeps extra as an object, not a JSON string
+	b, err := typ.ProxyConfig(e, endpoint.ProxyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	stream := cfg["outbounds"].([]any)[0].(map[string]any)["streamSettings"].(map[string]any)
+	xs := stream["xhttpSettings"].(map[string]any)
+	if _, ok := xs["extra"]; ok {
+		t.Errorf("extra stayed a string setting: %+v", xs)
+	}
+	if xs["xPaddingBytes"] != "100-1000" || xs["path"] != "/0123456789abcdef" {
+		t.Errorf("xhttpSettings: %+v", xs)
+	}
+	if _, ok := xs["xmux"].(map[string]any); !ok {
+		t.Errorf("xmux not an object: %+v", xs)
+	}
+
+	// the masked URI hides nested secret values
+	e.Params["extra"] = `{"xPaddingKey":"secret","headers":{"X-Token":"abc"},"downloadSettings":{"security":"tls"}}`
+	masked, err := endpoint.MaskedURI(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(masked, "secret") || strings.Contains(masked, "abc") || strings.Contains(masked, "downloadSettings") {
+		t.Errorf("a secret survives masking: %s", masked)
+	}
+	if !strings.Contains(decoded, "xPaddingBytes") {
+		t.Errorf("the round trip lost extra: %s", decoded)
+	}
+}
+
+func TestXHTTPExtraRefusals(t *testing.T) {
+	for name, raw := range map[string]string{
+		"not json":      `{`,
+		"array":         `[1]`,
+		"string":        `"x"`,
+		"trailing":      `{} {}`,
+		"duplicate":     `{"xmux":{"maxConnections":1,"maxConnections":2}}`,
+		"host conflict": `{"host":"evil.example"}`,
+		"path conflict": `{"path":"/evil"}`,
+		"bad bool":      `{"noGRPCHeader":"yes"}`,
+		"bad range":     `{"xPaddingBytes":"a-b"}`,
+		"bad headers":   `{"headers":{"X":"a"},"xmux":{"maxConnections":true}}`,
+		"too big":       `{"x":"` + strings.Repeat("a", endpoint.MaxExtraBytes) + `"}`,
+	} {
+		e := seedEndpoint()
+		e.Params["extra"] = raw
+		typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+		if errs := typ.Check(rendered(func(r *render.RenderedEndpoint) { r.Params["extra"] = raw })); len(errs) == 0 {
+			t.Errorf("%s: accepted %q", name, raw)
+		}
+	}
+	// blank is absent, {} is present but empty
+	if errs := endpoint.Check(rendered(func(r *render.RenderedEndpoint) { r.Params["extra"] = "  " })); len(errs) != 0 {
+		t.Errorf("blank extra refused: %v", errs)
+	}
+}
+
+func TestXHTTPExtraUnknownFieldWarns(t *testing.T) {
+	e := rendered(func(r *render.RenderedEndpoint) { r.Params["extra"] = `{"futureSetting":1}` })
+	w := endpoint.Warnings(e)
+	if len(w) != 1 || !strings.Contains(w[0], "futureSetting") {
+		t.Fatalf("warning: %v", w)
+	}
+	// the unknown field is preserved in the URI
+	ep := seedEndpoint()
+	ep.Params["extra"] = `{"futureSetting":1}`
+	typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+	if uri := typ.URI(ep); !strings.Contains(uri, "futureSetting") {
+		t.Errorf("unknown field dropped: %s", uri)
+	}
+}
+
+func TestXHTTPExtraSemanticConflicts(t *testing.T) {
+	for name, raw := range map[string]string{
+		"xmux both":            `{"xmux":{"maxConnections":2,"maxConcurrency":2}}`,
+		"uplink placement":     `{"uplinkDataPlacement":"header"}`,
+		"padding placement":    `{"xPaddingPlacement":"somewhere"}`,
+		"padding disabled":     `{"xPaddingBytes":"0-1000"}`,
+		"nested extra":         `{"extra":{"xPaddingBytes":1}}`,
+		"session id placement": `{"sessionIDPlacement":"nowhere"}`,
+	} {
+		e := seedEndpoint()
+		e.Params["extra"] = raw
+		typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+		if errs := typ.Check(rendered(func(r *render.RenderedEndpoint) { r.Params["extra"] = raw })); len(errs) == 0 {
+			t.Errorf("%s: accepted %q", name, raw)
+		}
+	}
+	// packet-up makes an uplink header placement valid.
+	e := seedEndpoint()
+	e.Params["mode"] = "packet-up"
+	e.Params["extra"] = `{"uplinkDataPlacement":"header"}`
+	typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+	if errs := typ.Check(rendered(func(r *render.RenderedEndpoint) {
+		r.Params["mode"] = "packet-up"
+		r.Params["extra"] = `{"uplinkDataPlacement":"header"}`
+	})); len(errs) != 0 {
+		t.Errorf("packet-up uplink header refused: %v", errs)
+	}
+}
+
+func TestXHTTPExtraEmptyObjectIsPresent(t *testing.T) {
+	e := seedEndpoint()
+	e.Params["extra"] = "{}"
+	typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+	uri := typ.URI(e)
+	if !strings.Contains(uri, "&extra=%7B%7D") {
+		t.Errorf("{} is not kept distinct: %s", uri)
+	}
+	if errs := typ.Check(rendered(func(r *render.RenderedEndpoint) { r.Params["extra"] = "{}" })); len(errs) != 0 {
+		t.Errorf("{} refused: %v", errs)
+	}
+}
+
+func TestIPv6URIHasBrackets(t *testing.T) {
+	e := seedEndpoint()
+	e.Host = "2001:db8::1"
+	typ, _ := endpoint.Lookup(endpoint.VlessXHTTPTLS)
+	uri := typ.URI(e)
+	if !strings.Contains(uri, "@[2001:db8::1]:443?") {
+		t.Errorf("IPv6 URI: %s", uri)
+	}
+	var cfg map[string]any
+	b, err := typ.ProxyConfig(e, endpoint.ProxyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	addr := cfg["outbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["address"]
+	if addr != "2001:db8::1" {
+		t.Errorf("native address keeps brackets: %v", addr)
+	}
+
+	// A bracketed literal is accepted too and never leaks brackets into the URI.
+	e.Host = "[2001:db8::2]"
+	if uri := typ.URI(e); !strings.Contains(uri, "@[2001:db8::2]:443?") || strings.Contains(uri, "[[") {
+		t.Errorf("bracketed IPv6 URI: %s", uri)
+	}
+	b, err = typ.ProxyConfig(e, endpoint.ProxyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	addr = cfg["outbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["address"]
+	if addr != "2001:db8::2" {
+		t.Errorf("bracketed native address: %v", addr)
+	}
+}
+
+// h2Params is a JSON object in the pinned core, not a string: a template that
+// passes one must not be refused as a type error.
+func TestXHTTPExtraH2ParamsObject(t *testing.T) {
+	raw := `{"h2Params":{"maxConcurrentStreams":100}}`
+	x, err := endpoint.ParseExtra(raw)
+	if err != nil {
+		t.Fatalf("h2Params object refused: %v", err)
+	}
+	if x.Empty() {
+		t.Fatal("h2Params was dropped")
+	}
+	if _, err := endpoint.ParseExtra(`{"h2Params":"not an object"}`); err == nil {
+		t.Fatal("a string h2Params was accepted")
 	}
 }

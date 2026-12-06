@@ -31,6 +31,9 @@ var (
 	// EndpointFields is endpoint.Check: the per-type checks of rendered
 	// endpoint fields.
 	EndpointFields func(e render.RenderedEndpoint) []string
+	// EndpointWarnings is endpoint.Warnings: accepted endpoint settings that
+	// may not have the effect their author expects.
+	EndpointWarnings func(e render.RenderedEndpoint) []string
 )
 
 // Validate runs every check. It never fails: problems are findings.
@@ -76,6 +79,11 @@ func Validate(ctx context.Context, in Input) finding.Report {
 		for _, e := range rendered.Endpoints {
 			for _, msg := range EndpointFields(e) {
 				fs = append(fs, finding.Errorf("endpoints", manifest.Name, endpointLine(m, e.Key), "endpoint %q: %s", e.Key, msg))
+			}
+			if EndpointWarnings != nil {
+				for _, msg := range EndpointWarnings(e) {
+					fs = append(fs, finding.Warnf("endpoints", manifest.Name, endpointLine(m, e.Key), "endpoint %q: %s", e.Key, msg))
+				}
 			}
 		}
 	}

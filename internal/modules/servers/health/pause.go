@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
@@ -79,11 +80,15 @@ func (s *Service) Pause(ctx context.Context, ids []int64, d time.Duration, until
 // Resume ends a pause by hand: the queued resume job is cancelled so it cannot
 // end a later pause, and the server is `unknown` until new results arrive.
 func (s *Service) Resume(ctx context.Context, id int64, actor string) error {
+	// The profile's switches are read before the write transaction: a read on
+	// the write connection's callback is what the module rules forbid, and the
+	// switches do not change while this resume runs.
+	selfOn, statsOn, proxyOn := s.roundSwitches(ctx, id)
 	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		if _, err := s.Jobs.CancelQueued(ctx, tx, JobResume, store.ServerSubject(id), actor); err != nil {
 			return err
 		}
-		return s.resumeTx(ctx, tx, id, actor, "member")
+		return s.resumeTx(ctx, tx, id, actor, "member", selfOn, statsOn, proxyOn)
 	})
 	if err == nil {
 		s.Jobs.Kick()
@@ -91,8 +96,9 @@ func (s *Service) Resume(ctx context.Context, id int64, actor string) error {
 	return err
 }
 
-// resumeTx ends a pause in tx and queues a round of checks.
-func (s *Service) resumeTx(ctx context.Context, tx *sqlx.Tx, id int64, actor, by string) error {
+// resumeTx ends a pause in tx and queues a round of checks. The caller passes
+// the profile's switches because it reads them outside the transaction.
+func (s *Service) resumeTx(ctx context.Context, tx *sqlx.Tx, id int64, actor, by string, selfOn, statsOn, proxyOn bool) error {
 	h, err := store.GetHealth(ctx, tx, id)
 	if err != nil {
 		return err
@@ -112,7 +118,7 @@ func (s *Service) resumeTx(ctx context.Context, tx *sqlx.Tx, id int64, actor, by
 		Payload: map[string]any{"by": by}}); err != nil {
 		return err
 	}
-	_, err = s.enqueueRound(ctx, tx, id, actor, s.ProxyDelay)
+	_, err = s.enqueueRound(ctx, tx, id, actor, s.ProxyDelay, selfOn, statsOn, proxyOn)
 	return err
 }
 
@@ -123,6 +129,8 @@ func (s *Service) resumeStep(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
+	// Resolved before the write transaction, like Resume.
+	selfOn, statsOn, proxyOn := s.roundSwitches(ctx, p.ServerID)
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		h, err := store.GetHealth(ctx, tx, p.ServerID)
 		if err != nil {
@@ -133,7 +141,7 @@ func (s *Service) resumeStep(ctx context.Context, r *jobs.Run) error {
 			return nil
 		}
 		r.Log().Info("The pause is over")
-		return s.resumeTx(ctx, tx, p.ServerID, r.Info().Actor(), "timer")
+		return s.resumeTx(ctx, tx, p.ServerID, r.Info().Actor(), "timer", selfOn, statsOn, proxyOn)
 	})
 }
 
@@ -145,14 +153,19 @@ type RunResult struct {
 	OverBudget bool
 }
 
-// RunNow queues a full round for one server at once: the self-check, the proxy
-// test and an on-demand external check.
+// RunNow queues the enabled checks for one server at once: the self-check and
+// SSH stats, the proxy test, a distributed round and an on-demand external
+// check. A disabled piece is never queued, even here.
 func (s *Service) RunNow(ctx context.Context, id int64, actor string) (RunResult, error) {
 	var res RunResult
 	cfg, err := s.Config(ctx)
 	if err != nil {
 		return res, err
 	}
+	profile := s.effectiveProfile(ctx, id)
+	distOn := profile.Type == "distributed"
+	selfOn, statsOn, proxyOn := profile.Enabled(dist.BuiltinSelf), profile.StatsSSH, profile.Enabled(dist.BuiltinProxy)
+	extOn := profile.Enabled(dist.BuiltinExternal)
 	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		h, err := store.GetHealth(ctx, tx, id)
 		if err != nil {
@@ -161,9 +174,19 @@ func (s *Service) RunNow(ctx context.Context, id int64, actor string) (RunResult
 		if h.State != "active" || h.Retiring {
 			return ErrNotActive
 		}
-		res.Busy, err = s.enqueueRound(ctx, tx, id, actor, 0)
-		if err != nil || res.Busy {
-			return err
+		if selfOn || statsOn || proxyOn {
+			res.Busy, err = s.enqueueRound(ctx, tx, id, actor, 0, selfOn, statsOn, proxyOn)
+			if err != nil || res.Busy {
+				return err
+			}
+		}
+		if distOn {
+			if err := s.enqueueDist(ctx, tx, id, actor); err != nil {
+				return err
+			}
+		}
+		if !extOn {
+			return nil
 		}
 		ok, _, err := s.budget(ctx, tx, id, ExternalOnDemand, cfg, s.now())
 		if err != nil {

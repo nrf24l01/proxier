@@ -49,6 +49,22 @@ vless://{uuid}@{host}:443?encryption=none&security=tls&sni={host}&fp=chrome&host
 | `fp=chrome`, `alpn=h2` | as in the original |
 | `#display-name` | percent-encoded UTF-8, e.g. `%F0%9F%87%B3%F0%9F%87%B1%20Netherlands%201` |
 
+## params.extra
+
+An endpoint may set `params.extra`, a JSON **string** of extra XHTTP settings. The endpoint type parses it, validates every field against the XHTTP settings of the pinned xray-core revision, and merges the object into the client's `xhttpSettings` as an object. It is added to the URI whenever it is present, so an absent value and `{}` stay distinct. The merge is with the endpoint's own `host`, `path` and `mode`, not with the server's stack: the seed server config (`xray-config.json`) sets its own `xhttpSettings.extra`, and a setting the two disagree on (padding, XMUX, an uplink placement) makes clients and the server fail to talk. Change both sides together.
+
+| Rule | Behaviour |
+|---|---|
+| Absent vs empty | an absent or blank `params.extra` means no extra settings and no `extra` parameter. `{}` is present, empty and round-trips as `&extra=%7B%7D`, so storage and the URI do not confuse it with absent. |
+| Zero and false | `0`, `false` and empty strings are kept as written: they are settings, not "unset". |
+| Unknown fields | kept in the object with a warning ("not a setting of this xray; it is kept but may have no effect"). A newer core may understand them; Proxier does not claim it does. |
+| Reserved fields | `host`, `path`, `mode` and a nested `extra` are refused: the endpoint owns the first three and nesting would be ambiguous. |
+| Shape | one JSON object only, at most 32 KiB, no duplicate keys at any depth, nothing after it. Known fields are type-checked: booleans, strings, integers, ranges (`100-1000`), header objects, `downloadSettings` and `xmux` objects. The merged object then goes through the pinned xray's own `xhttpSettings` builder, so semantic conflicts it knows (both `maxConnections` and `maxConcurrency`, an uplink placement outside `packet-up`, a `GET` uplink outside `packet-up`, bad padding placement) are refused at validation. |
+| Secrets | `xPaddingKey`, header values and values under `downloadSettings` are masked in previews and logs. |
+| URI | the compact JSON is URL-escaped exactly once as the whole `extra` parameter; the client decodes it back into the same object. `net.JoinHostPort` writes the host, so an IPv6 proxy hostname is bracketed and the URI stays parseable; bracketed and unbracketed IPv6 input are both accepted, and xray's `address` never carries brackets. |
+
+Validation reports a bad `params.extra` as an endpoint finding, so a template version cannot publish with an object xray would reject. A warning does not block publishing.
+
 ## Checks for this template
 
 - **Self-check**: `compose-running` (nginx, xray, certbot running), `http-local` (the decoy site returns `200` when asked for the proxy hostname on the server itself), `cert-expiry` on `certbot/conf/live/<host>/fullchain.pem`, `disk-free`.

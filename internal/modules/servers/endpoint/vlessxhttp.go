@@ -3,6 +3,7 @@ package endpoint
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -26,7 +27,11 @@ var (
 )
 
 func init() {
-	register(Type{Name: VlessXHTTPTLS, Check: checkVlessXHTTP, URI: uriVlessXHTTP, ProxyConfig: configVlessXHTTP, Mask: maskVlessXHTTP})
+	register(Type{Name: VlessXHTTPTLS, Check: checkVlessXHTTP, Warn: warnVlessXHTTP, URI: uriVlessXHTTP, ProxyConfig: configVlessXHTTP, Mask: maskVlessXHTTP})
+}
+
+func warnVlessXHTTP(e render.RenderedEndpoint) []string {
+	return extraWarnings(Endpoint{Params: e.Params})
 }
 
 // maskVlessXHTTP hides the UUID and the secret path; the path keeps its
@@ -38,6 +43,9 @@ func maskVlessXHTTP(e Endpoint) Endpoint {
 	}
 	if _, ok := params["path"]; ok {
 		params["path"] = "/" + Masked
+	}
+	if raw, ok := params["extra"]; ok {
+		params["extra"] = maskExtra(raw)
 	}
 	e.Params, e.Credential = params, Masked
 	return e
@@ -72,7 +80,25 @@ func checkVlessXHTTP(e render.RenderedEndpoint) []string {
 	if strings.TrimSpace(e.Params["alpn"]) == "" {
 		out = append(out, "params.alpn is missing")
 	}
+	if len(out) == 0 {
+		if _, err := ParseExtra(e.Params["extra"]); err != nil {
+			out = append(out, err.Error())
+		} else if _, err := mergedXHTTPSettings(Endpoint{Key: e.Key, Host: e.Host, Port: e.Port, Credential: e.Credential, Params: e.Params}); err != nil {
+			// The pinned xray's own xhttpSettings parser checks mode, placement
+			// and xmux combinations that the structural checks cannot.
+			out = append(out, err.Error())
+		}
+	}
 	return out
+}
+
+// unbracket accepts an IPv6 literal in either form; the URI adds brackets and
+// xray's address field takes none.
+func unbracket(host string) string {
+	if len(host) > 1 && strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 
 // xhttpHost is the HTTP Host of the XHTTP requests: the endpoint's own host
@@ -94,9 +120,7 @@ func uriVlessXHTTP(e Endpoint) string {
 	b.WriteString("vless://")
 	b.WriteString(e.Credential)
 	b.WriteByte('@')
-	b.WriteString(e.Host)
-	b.WriteByte(':')
-	b.WriteString(strconv.Itoa(e.Port))
+	b.WriteString(net.JoinHostPort(unbracket(e.Host), strconv.Itoa(e.Port)))
 	b.WriteString("?encryption=none&security=tls")
 	b.WriteString("&sni=" + q(e.Params["sni"]))
 	b.WriteString("&fp=" + q(e.Params["fp"]))
@@ -105,6 +129,11 @@ func uriVlessXHTTP(e Endpoint) string {
 	b.WriteString("&type=xhttp")
 	b.WriteString("&path=" + q(e.Params["path"]))
 	b.WriteString("&mode=" + q(e.Params["mode"]))
+	if x, err := extraOf(e); err == nil && x.Raw != "" {
+		// The value is escaped exactly once, as the whole parameter. A client
+		// decodes it back into the same JSON object.
+		b.WriteString("&extra=" + q(x.Raw))
+	}
 	if e.DisplayName != "" {
 		b.WriteByte('#')
 		b.WriteString(url.PathEscape(e.DisplayName))
@@ -124,6 +153,7 @@ func configVlessXHTTP(e Endpoint, o ProxyOptions) ([]byte, error) {
 	if o.Address != "" {
 		addr = o.Address
 	}
+	addr = unbracket(addr)
 	if o.Port != 0 {
 		port = o.Port
 	}
@@ -137,6 +167,10 @@ func configVlessXHTTP(e Endpoint, o ProxyOptions) ([]byte, error) {
 	if o.PinCert != "" {
 		tls["pinnedPeerCertSha256"] = o.PinCert
 	}
+	xhttpSettings, err := mergedXHTTPSettings(e)
+	if err != nil {
+		return nil, fmt.Errorf("endpoint %s: %w", e.Key, err)
+	}
 	cfg := map[string]any{
 		"log": map[string]any{"loglevel": "none", "access": "none"},
 		"outbounds": []any{map[string]any{
@@ -147,7 +181,7 @@ func configVlessXHTTP(e Endpoint, o ProxyOptions) ([]byte, error) {
 			}}},
 			"streamSettings": map[string]any{
 				"network": "xhttp", "security": "tls", "tlsSettings": tls,
-				"xhttpSettings": map[string]any{"path": e.Params["path"], "mode": e.Params["mode"], "host": xhttpHost(e)},
+				"xhttpSettings": xhttpSettings,
 			},
 		}},
 	}

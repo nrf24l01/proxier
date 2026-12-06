@@ -1,0 +1,415 @@
+package pages
+
+import (
+	"strconv"
+
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+// healthSourcesPage configures Prometheus-compatible data sources.
+templ healthSourcesPage(s ui.Shell, pages []ui.SettingsPage, v sourcesPageView) {
+	@ui.SettingsLayout(s, pages, "integrations") {
+		<div class="set-head">
+			<h2>{ i18n.T(ctx, "settings.integrations.health") }</h2>
+			<p>{ i18n.T(ctx, "health.mon.sources.note") }</p>
+		</div>
+		if v.Saved {
+			<div class="form">
+				@ui.Alert("pine", "status") {
+					{ i18n.T(ctx, "health.mon.saved") }
+				}
+			</div>
+		}
+		if v.Err != "" {
+			<div class="form">
+				@ui.Alert("gold", "alert") {
+					{ v.Err }
+				}
+			</div>
+		}
+		<section class="form">
+			<h3>{ i18n.T(ctx, "health.mon.sources.list") }</h3>
+			if len(v.Sources) == 0 {
+				<p class="subtle">{ i18n.T(ctx, "health.mon.sources.none") }</p>
+			} else {
+				<table class="tbl">
+					<thead>
+						<tr>
+							<th>{ i18n.T(ctx, "health.mon.key") }</th>
+							<th>{ i18n.T(ctx, "health.mon.name") }</th>
+							<th>URL</th>
+							<th>{ i18n.T(ctx, "health.mon.enabled") }</th>
+							<th></th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, src := range v.Sources {
+							<tr>
+								<td>{ src.Key }</td>
+								<td>{ src.Name }</td>
+								<td class="mono">{ src.BaseURL }</td>
+								<td>
+									if src.Enabled {
+										@ui.Status("ok", i18n.T(ctx, "health.mon.on"))
+									} else {
+										@ui.Status("unknown", i18n.T(ctx, "health.mon.off"))
+									}
+								</td>
+								<td class="actions">
+									<a class="pc-btn pc-sm" href={ "/settings/integrations/health?id=" + strconv.FormatInt(src.ID, 10) }>{ i18n.T(ctx, "health.mon.edit") }</a>
+									<form method="post" action="/settings/integrations/health/source/test" hx-post="/settings/integrations/health/source/test" hx-target="#src-test" hx-swap="innerHTML">
+										<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+										<input type="hidden" name="id" value={ strconv.FormatInt(src.ID, 10) }/>
+										<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "health.mon.test") }</button>
+									</form>
+									<form method="post" action="/settings/integrations/health/source/delete">
+										<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+										<input type="hidden" name="id" value={ strconv.FormatInt(src.ID, 10) }/>
+										<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "health.mon.delete") }</button>
+									</form>
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			}
+			<div id="src-test" aria-live="polite"></div>
+		</section>
+		<section class="form">
+			<h3>
+				if v.Form.ID > 0 {
+					{ i18n.T(ctx, "health.mon.source.edit") }
+				} else {
+					{ i18n.T(ctx, "health.mon.source.new") }
+				}
+			</h3>
+			<form method="post" action="/settings/integrations/health/source" class="form">
+				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+				<input type="hidden" name="id" value={ strconv.FormatInt(v.Form.ID, 10) }/>
+				<div class="field">
+					<label for="src-key" class="lbl">{ i18n.T(ctx, "health.mon.key") }</label>
+					<input id="src-key" name="key" class="pc-inp" value={ v.Form.Key } required/>
+				</div>
+				<div class="field">
+					<label for="src-name" class="lbl">{ i18n.T(ctx, "health.mon.name") }</label>
+					<input id="src-name" name="name" class="pc-inp" value={ v.Form.Name }/>
+				</div>
+				<div class="field">
+					<label for="src-url" class="lbl">URL</label>
+					<input id="src-url" name="base_url" class="pc-inp mono" value={ v.Form.BaseURL } placeholder="https://prometheus.example.com" required/>
+					<div class="help">{ i18n.T(ctx, "health.mon.source.url_help") }</div>
+				</div>
+				<div class="field">
+					<label class="check">
+						<input type="checkbox" name="enabled" checked?={ v.Form.ID == 0 || v.Form.Enabled }/>
+						<span>{ i18n.T(ctx, "health.mon.enabled") }</span>
+					</label>
+				</div>
+				<div class="field">
+					<label for="src-auth" class="lbl">{ i18n.T(ctx, "health.mon.source.auth") }</label>
+					<select id="src-auth" name="auth_kind" class="pc-inp">
+						for _, k := range []string{"none", "basic", "bearer"} {
+							<option value={ k } selected?={ v.Form.AuthKind == k }>{ k }</option>
+						}
+					</select>
+				</div>
+				<div class="field">
+					<label for="src-user" class="lbl">{ i18n.T(ctx, "health.mon.source.username") }</label>
+					<input id="src-user" name="username" class="pc-inp" value={ v.Form.Username } autocomplete="off"/>
+				</div>
+				<div class="field">
+					<label for="src-secret" class="lbl">{ i18n.T(ctx, "health.mon.source.secret") }</label>
+					<input id="src-secret" name="secret" type="password" class="pc-inp" autocomplete="off"/>
+					if v.Form.HasSecret {
+						<label class="check">
+							<input type="checkbox" name="clear_secret"/>
+							<span>{ i18n.T(ctx, "health.mon.source.clear") }</span>
+						</label>
+					}
+					<div class="help">{ i18n.T(ctx, "health.mon.source.secret_help") }</div>
+				</div>
+				<div class="field">
+					<label for="src-ca" class="lbl">{ i18n.T(ctx, "health.mon.source.ca") }</label>
+					<textarea id="src-ca" name="ca" class="pc-inp mono" rows="4"></textarea>
+					if v.Form.HasCA {
+						<label class="check">
+							<input type="checkbox" name="clear_ca"/>
+							<span>{ i18n.T(ctx, "health.mon.source.clear") }</span>
+						</label>
+					}
+				</div>
+				<div class="field">
+					<label for="src-headers" class="lbl">{ i18n.T(ctx, "health.mon.source.headers") }</label>
+					<textarea id="src-headers" name="headers" class="pc-inp mono" rows="3">{ v.Form.Headers }</textarea>
+					<div class="help">{ i18n.T(ctx, "health.mon.source.headers_help") }</div>
+				</div>
+				<div class="field">
+					<label for="src-timeout" class="lbl">{ i18n.T(ctx, "health.mon.source.timeout") }</label>
+					<input id="src-timeout" name="timeout_ms" type="number" class="pc-inp" value={ strconv.FormatInt(v.Form.TimeoutMS, 10) }/>
+				</div>
+				<div class="field">
+					<label for="src-series" class="lbl">{ i18n.T(ctx, "health.mon.source.max_series") }</label>
+					<input id="src-series" name="max_series" type="number" class="pc-inp" value={ strconv.Itoa(v.Form.MaxSeries) }/>
+				</div>
+				<div class="field">
+					<label for="src-bytes" class="lbl">{ i18n.T(ctx, "health.mon.source.max_bytes") }</label>
+					<input id="src-bytes" name="max_bytes" type="number" class="pc-inp" value={ strconv.FormatInt(v.Form.MaxBytes, 10) }/>
+				</div>
+				<div class="form-actions">
+					<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "health.mon.save") }</button>
+					if v.Form.ID > 0 {
+						<a class="pc-btn" href="/settings/integrations/health">{ i18n.T(ctx, "health.mon.cancel") }</a>
+					}
+				</div>
+			</form>
+		</section>
+	}
+}
+
+templ sourceTestFragment(v sourceTestView) {
+	if v.OK {
+		@ui.Alert("pine", "status") {
+			{ v.Msg }
+		}
+	} else {
+		@ui.Alert("gold", "alert") {
+			{ v.Msg }
+		}
+	}
+}
+
+// healthProfilesPage configures profiles and assigns them to servers.
+// healthPreviewFragment is the side-effect-free result of running the
+// editor's checks against one server's live data sources.
+templ healthPreviewFragment(v healthPreviewView) {
+	if v.Err != "" {
+		@ui.Alert("gold", "alert") {
+			{ v.Err }
+		}
+	}
+	if len(v.Rows) == 0 && v.Err == "" {
+		<p class="subtle">{ i18n.T(ctx, "health.mon.preview.empty") }</p>
+	}
+	if len(v.Rows) > 0 {
+		<table class="tbl">
+			<thead>
+				<tr>
+					<th>{ i18n.T(ctx, "health.mon.preview.check") }</th>
+					<th>{ i18n.T(ctx, "health.mon.endpoint") }</th>
+					<th>{ i18n.T(ctx, "health.mon.probe") }</th>
+					<th>{ i18n.T(ctx, "health.mon.preview.status") }</th>
+					<th>{ i18n.T(ctx, "health.mon.preview.value") }</th>
+					<th>{ i18n.T(ctx, "health.mon.preview.measured") }</th>
+					<th>{ i18n.T(ctx, "health.mon.preview.metrics") }</th>
+					<th>{ i18n.T(ctx, "health.mon.preview.detail") }</th>
+				</tr>
+			</thead>
+			<tbody>
+				for _, r := range v.Rows {
+					<tr>
+						<td class="mono">{ r.Check }</td>
+						<td class="mono">{ r.Endpoint }</td>
+						<td class="mono">{ r.Probe }</td>
+						<td>@ui.Status(distStatusKind(r.Status), distStatusLabel(ctx, r.Status))</td>
+						<td class="mono">{ r.Value }</td>
+						<td title={ r.At }>{ r.Ago }</td>
+						<td class="mono">{ r.Metrics }</td>
+						<td class="subtle">{ r.Detail }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+	for _, s := range v.Sources {
+		if s.Error != "" {
+			@ui.Alert("gold", "alert") {
+				{ s.Key }: { s.Error }
+			}
+		} else {
+			@ui.Status("ok", s.Key)
+		}
+	}
+	for _, w := range v.Warnings {
+		<div class="help">{ w }</div>
+	}
+}
+
+templ healthProfilesPage(s ui.Shell, pages []ui.SettingsPage, v profilePageView) {
+	@ui.SettingsLayout(s, pages, "servers") {
+		<div class="set-head">
+			<h2>{ i18n.T(ctx, "settings.servers.health") }</h2>
+			<p>{ i18n.T(ctx, "health.mon.profiles.note") }</p>
+		</div>
+		if v.Saved {
+			<div class="form">
+				@ui.Alert("pine", "status") {
+					{ i18n.T(ctx, "health.mon.saved") }
+				}
+			</div>
+		}
+		if v.Err != "" {
+			<div class="form">
+				@ui.Alert("gold", "alert") {
+					{ v.Err }
+				}
+			</div>
+		}
+		<section class="form">
+			<h3>{ i18n.T(ctx, "health.mon.profiles.list") }</h3>
+			<table class="tbl">
+				<thead>
+					<tr>
+						<th>{ i18n.T(ctx, "health.mon.key") }</th>
+						<th>{ i18n.T(ctx, "health.mon.name") }</th>
+						<th>{ i18n.T(ctx, "health.mon.type") }</th>
+						<th>{ i18n.T(ctx, "health.mon.checks_n") }</th>
+						<th>{ i18n.T(ctx, "health.mon.default") }</th>
+						<th></th>
+					</tr>
+				</thead>
+				<tbody>
+					for _, p := range v.Profiles {
+						<tr>
+							<td>{ p.Key }</td>
+							<td>{ p.Name }</td>
+							<td>{ p.Type }</td>
+							<td>{ strconv.Itoa(len(p.Checks)) }</td>
+							<td>
+								if p.Default {
+									@ui.Status("ok", i18n.T(ctx, "health.mon.yes"))
+								}
+							</td>
+							<td class="actions">
+								<a class="pc-btn pc-sm" href={ "/settings/servers/health?id=" + strconv.FormatInt(p.ID, 10) }>{ i18n.T(ctx, "health.mon.edit") }</a>
+								if !p.Default {
+									<form method="post" action="/settings/servers/health/profile/delete">
+										<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+										<input type="hidden" name="id" value={ strconv.FormatInt(p.ID, 10) }/>
+										<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "health.mon.delete") }</button>
+									</form>
+								}
+							</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		</section>
+		<section class="form">
+			<h3>
+				if v.Key != "" {
+					{ i18n.T(ctx, "health.mon.profile.edit") }
+				} else {
+					{ i18n.T(ctx, "health.mon.profile.new") }
+				}
+			</h3>
+			<form method="post" action="/settings/servers/health/profile" class="form">
+				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+				if v.ID != 0 {
+					<input type="hidden" name="id" value={ strconv.FormatInt(v.ID, 10) }/>
+				}
+				<div class="field">
+					<label for="pr-key" class="lbl">{ i18n.T(ctx, "health.mon.key") }</label>
+					<input id="pr-key" name="key" class="pc-inp" value={ v.Key } required/>
+				</div>
+				<div class="field">
+					<label for="pr-name" class="lbl">{ i18n.T(ctx, "health.mon.name") }</label>
+					<input id="pr-name" name="name" class="pc-inp" value={ v.Name }/>
+				</div>
+				<div class="field">
+					<label for="pr-type" class="lbl">{ i18n.T(ctx, "health.mon.type") }</label>
+					<select id="pr-type" name="type" class="pc-inp">
+						<option value="distributed" selected?={ v.Type != "legacy" }>distributed</option>
+						<option value="legacy" selected?={ v.Type == "legacy" }>legacy</option>
+					</select>
+				</div>
+				<div class="field">
+					<span class="lbl">{ i18n.T(ctx, "health.mon.profile.builtin") }</span>
+					<label class="check"><input type="checkbox" name="builtin_reference" checked?={ v.Builtin[0] }/><span>{ i18n.T(ctx, "health.mon.builtin.reference") }</span></label>
+					<label class="check"><input type="checkbox" name="builtin_self" checked?={ v.Builtin[1] }/><span>{ i18n.T(ctx, "health.mon.builtin.self") }</span></label>
+					<label class="check"><input type="checkbox" name="builtin_proxy" checked?={ v.Builtin[2] }/><span>{ i18n.T(ctx, "health.mon.builtin.proxy") }</span></label>
+					<label class="check"><input type="checkbox" name="builtin_external" checked?={ v.Builtin[3] }/><span>{ i18n.T(ctx, "health.mon.builtin.external") }</span></label>
+					<label class="check"><input type="checkbox" name="builtin_previous_ip" checked?={ v.Builtin[4] }/><span>{ i18n.T(ctx, "health.mon.builtin.previous") }</span></label>
+					<label class="check"><input type="checkbox" name="stats_ssh" checked?={ v.StatsSSH }/><span>{ i18n.T(ctx, "health.mon.builtin.stats") }</span></label>
+				</div>
+				<div class="field">
+					<label class="check"><input type="checkbox" name="is_default" checked?={ v.Default }/><span>{ i18n.T(ctx, "health.mon.profile.default") }</span></label>
+				</div>
+				<div class="field">
+					<span class="lbl">{ i18n.T(ctx, "health.mon.policy") }</span>
+					<label class="lbl" for="pr-min">{ i18n.T(ctx, "health.mon.policy.min") }</label>
+					<input id="pr-min" name="min_primary_observations" type="number" class="pc-inp" value={ strconv.Itoa(v.Policy.MinPrimaryObservations) }/>
+					<label class="lbl" for="pr-cov">{ i18n.T(ctx, "health.mon.policy.coverage") }</label>
+					<input id="pr-cov" name="min_primary_coverage" type="number" class="pc-inp" value={ strconv.Itoa(v.Policy.Percent()) }/>
+					<label class="lbl" for="pr-hok">{ i18n.T(ctx, "health.mon.policy.healthy") }</label>
+					<input id="pr-hok" name="healthy_success_ratio" type="number" class="pc-inp" value={ strconv.Itoa(int(v.Policy.HealthySuccessRatio * 100)) }/>
+					<label class="lbl" for="pr-fail">{ i18n.T(ctx, "health.mon.policy.failure") }</label>
+					<input id="pr-fail" name="failure_success_ratio" type="number" class="pc-inp" value={ strconv.Itoa(int(v.Policy.FailureSuccessRatio * 100)) }/>
+					<label class="lbl" for="pr-refs">{ i18n.T(ctx, "health.mon.policy.reference") }</label>
+					<input id="pr-refs" name="min_reference_observations" type="number" class="pc-inp" value={ strconv.Itoa(v.Policy.MinReferenceObservations) }/>
+					<label class="lbl" for="pr-ctrl">{ i18n.T(ctx, "health.mon.policy.control") }</label>
+					<input id="pr-ctrl" name="min_control_observations" type="number" class="pc-inp" value={ strconv.Itoa(v.Policy.MinControlObservations) }/>
+					<label class="lbl" for="pr-ctrls">{ i18n.T(ctx, "health.mon.policy.control_success") }</label>
+					<input id="pr-ctrls" name="min_control_success" type="number" class="pc-inp" value={ strconv.Itoa(v.Policy.MinControlSuccess) }/>
+					<label class="lbl" for="pr-rounds">{ i18n.T(ctx, "health.mon.policy.rounds") }</label>
+					<input id="pr-rounds" name="confirm_rounds" type="number" class="pc-inp" value={ strconv.Itoa(v.Policy.ConfirmRounds) }/>
+					<label class="check"><input type="checkbox" name="require_server_failure_corroboration" checked?={ v.Policy.RequireServerFailureCorroboration }/><span>{ i18n.T(ctx, "health.mon.policy.corroborate") }</span></label>
+					<label class="check"><input type="checkbox" name="warn_makes_degraded" checked?={ v.Policy.WarnMakesDegraded }/><span>{ i18n.T(ctx, "health.mon.policy.warn") }</span></label>
+				</div>
+				<div class="field">
+					<label for="pr-checks" class="lbl">{ i18n.T(ctx, "health.mon.profile.checks") }</label>
+					<textarea id="pr-checks" name="checks" class="pc-inp mono" rows="18">{ v.Checks }</textarea>
+					<div class="help">{ i18n.T(ctx, "health.mon.profile.checks_help") }</div>
+				</div>
+				if v.CanPreview {
+					<div class="field">
+						<label for="pr-preview-server" class="lbl">{ i18n.T(ctx, "health.mon.preview.server") }</label>
+						<select id="pr-preview-server" name="server_id" class="pc-inp">
+							for _, s := range v.Servers {
+								<option value={ strconv.FormatInt(s.ID, 10) }>{ s.Name } ({ s.State })</option>
+							}
+						</select>
+						<div class="help">{ i18n.T(ctx, "health.mon.preview.help") }</div>
+					</div>
+				}
+				<div class="form-actions">
+					<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "health.mon.save") }</button>
+					if v.CanPreview {
+						<button type="button" class="pc-btn" hx-post="/settings/servers/health/preview" hx-target="#health-preview" hx-swap="innerHTML">{ i18n.T(ctx, "health.mon.preview.run") }</button>
+					}
+				</div>
+			</form>
+			if v.CanPreview {
+				<div id="health-preview" aria-live="polite"></div>
+			}
+		</section>
+		if v.CanAssign {
+			<section class="form">
+				<h3>{ i18n.T(ctx, "health.mon.assign") }</h3>
+				<form method="post" action="/settings/servers/health/assign" class="form">
+					<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+					<div class="field">
+						<label for="as-server" class="lbl">{ i18n.T(ctx, "health.mon.server") }</label>
+						<select id="as-server" name="server_id" class="pc-inp">
+							for _, s := range v.Servers {
+								<option value={ strconv.FormatInt(s.ID, 10) }>{ s.Name } ({ s.State })</option>
+							}
+						</select>
+					</div>
+					<div class="field">
+						<label for="as-profile" class="lbl">{ i18n.T(ctx, "health.mon.profile") }</label>
+						<select id="as-profile" name="profile_id" class="pc-inp">
+							<option value="0">{ i18n.T(ctx, "health.mon.assign_default") }</option>
+							for _, p := range v.Profiles {
+								<option value={ strconv.FormatInt(p.ID, 10) }>{ p.Key }</option>
+							}
+						</select>
+					</div>
+					<div class="form-actions">
+						<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "health.mon.assign") }</button>
+					</div>
+				</form>
+			</section>
+		}
+	}
+}

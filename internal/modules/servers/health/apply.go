@@ -178,6 +178,10 @@ func (s *Service) Apply(ctx context.Context, tx *sqlx.Tx, id int64, o Outcome, a
 
 // recordChange moves the server to the candidate and records the event.
 func (s *Service) recordChange(ctx context.Context, tx *sqlx.Tx, id int64, from string, o Outcome, now db.Time, actor string) error {
+	// A change that changes nothing records nothing and keeps "since".
+	if from == o.Candidate {
+		return nil
+	}
 	if err := store.SetHealthState(ctx, tx, id, o.Candidate, now, o.Reason.String()); err != nil {
 		return err
 	}

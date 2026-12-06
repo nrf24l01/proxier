@@ -321,6 +321,10 @@ func Endpoints(ctx context.Context, q sqlx.QueryerContext, serverID int64) ([]En
 
 // ReplaceEndpoints makes rows the server's endpoints.
 func ReplaceEndpoints(ctx context.Context, tx sqlx.ExtContext, serverID int64, rows []EndpointRow, at db.Time) error {
+	// A changed endpoint set invalidates observations of the old one.
+	if _, err := tx.ExecContext(ctx, `UPDATE servers_servers SET health_generation = health_generation + 1 WHERE id = ?`, serverID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM servers_endpoints WHERE server_id = ?`, serverID); err != nil {
 		return err
 	}

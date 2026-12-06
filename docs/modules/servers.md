@@ -259,6 +259,7 @@ Summarised here, defined in the process docs:
 - **Previous IPs**: the proxy test from home aimed at each previous IP (30 min), so a member hears when one works again ([IP change](../processes/servers/ip-change.md#steps-previous-ips)).
 - **Verdict** rules and flap protection: [health](../processes/servers/server-health.md). Subscriptions can hide unhealthy servers (per subscription).
 - **Stats**: collected in the same SSH session as the self-check ([stats](../processes/servers/server-stats.md)).
+- **Profiles**: a profile says which built-in checks run, which PromQL checks feed the verdict, and how much evidence confirms a change. Profiles and their Prometheus data sources are runtime configuration under Settings → Servers → Health monitoring and Settings → Integrations → Monitoring, not template manifest. The default profile after migration is `legacy` and behaves exactly as before. See [server health](../processes/servers/server-health.md#prometheus-monitoring) and [ADR 0020](../adr/0020-distributed-health-from-prometheus.md).
 
 ## AI IP checks
 

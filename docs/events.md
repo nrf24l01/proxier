@@ -78,6 +78,11 @@ The payload lists the fields beyond the subject. A member's events (`auth.*`, `m
 | `server.previous_ip_forgotten` | server | ip | off | **Forget** on the Health tab. |
 | `server.rollout_started` | rollout (`rollout:<id>`) | servers (names), to_version | off | A rolling upgrade began. |
 | `server.rollout_finished` | rollout | state (`done` / `stopped` / `cancelled`), done, failed, not_started, skipped | off | Recorded once, when the rollout is no longer running and no server of it is. |
+| `health.source_saved` | health (`health:monitoring`) | key, id | off | A Prometheus data source was added or changed. Secrets are never in the payload. |
+| `health.source_deleted` | health (`health:monitoring`) | key | off | A source no check references was deleted. Its own measurements and status go with it. |
+| `health.profile_saved` | health (`health:monitoring`) | key, id | off | A health profile was added or changed. |
+| `health.profile_deleted` | health (`health:monitoring`) | key | off | |
+| `health.profile_assigned` | health (`health:monitoring`) | server, profile (`default` when the assignment was removed) | off | Attributed to the member who assigned it. |
 | `health.home_offline` | — | reference check results | off | Telegram is unreachable anyway. It's shown on the dashboard. |
 | `health.foreign_unreachable` | — | reference check results | **on** | "Foreign internet is unreachable from home; server verdicts are on hold" |
 | `health.home_recovered` | — | duration | **on** | |

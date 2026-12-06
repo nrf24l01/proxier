@@ -39,6 +39,9 @@ type Type struct {
 	Name string
 	// Check returns what is wrong with the rendered fields, one sentence each.
 	Check func(e render.RenderedEndpoint) []string
+	// Warn returns what is accepted but may not work as the author expects,
+	// one sentence each (an unknown XHTTP extra field, for example).
+	Warn func(e render.RenderedEndpoint) []string
 	// URI is the connection URI that apps import.
 	URI func(e Endpoint) string
 	// ProxyConfig is the xray client JSON: one outbound, no inbounds.
@@ -104,6 +107,15 @@ func Check(e render.RenderedEndpoint) []string {
 		return nil // the manifest check reports an unknown type
 	}
 	return t.Check(e)
+}
+
+// Warnings is the non-fatal counterpart of Check.
+func Warnings(e render.RenderedEndpoint) []string {
+	t, ok := Lookup(e.Type)
+	if !ok || t.Warn == nil {
+		return nil
+	}
+	return t.Warn(e)
 }
 
 // DisplayName is "{flag} {country name} {number}", plus " · {key}" when the

@@ -16,6 +16,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/checkhost"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
+	"github.com/tikhonp/proxier/internal/modules/servers/health/dist"
 	"github.com/tikhonp/proxier/internal/modules/servers/manifest"
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy"
 	"github.com/tikhonp/proxier/internal/modules/servers/remote"
@@ -74,7 +75,10 @@ type Deps struct {
 	Settings *settings.Store
 	I18n     *i18n.Catalog
 	Stats    *stats.Service
-	Log      *slog.Logger
+	// Dist is the distributed monitoring store; nil means only the legacy
+	// checks exist (as in older tests).
+	Dist *dist.Store
+	Log  *slog.Logger
 	// Setup renders the checks of a server; Seams are read at use.
 	Setup func(ctx context.Context, serverID int64) (Setup, error)
 	Seams func() Seams
@@ -266,6 +270,13 @@ func (s *Service) Load(ctx context.Context, id int64, now time.Time) (CheckState
 	in.Home, _, err = store.GetHome(ctx, s.DB.R)
 	if err != nil {
 		return in, err
+	}
+	// The reference check is the evidence behind home's state. With it off in
+	// the server's profile, that stored state is not evidence any more: a value
+	// left over from before the switch was turned off must not freeze the
+	// verdict for good.
+	if !s.allows(ctx, id, dist.BuiltinReference) {
+		in.Home = ""
 	}
 	in.Paused = !h.PausedUntil.IsZero()
 	if in.Paused && h.PausedUntil.Before(store.PausedForever.Time) {
